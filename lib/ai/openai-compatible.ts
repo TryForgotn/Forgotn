@@ -1,0 +1,126 @@
+import "server-only";
+import { config } from "../config";
+import type { ChatMessage, GenerateOptions, ModelInfo, Provider, ProviderPolicy } from "./types";
+import { ProviderError } from "./types";
+import { fetchT, isPrivateHost, lines } from "./util";
+
+/**
+ * Any server that speaks the OpenAI-style /chat/completions API: llama.cpp
+ * server, LM Studio, vLLM, LocalAI, OpenRouter, OpenAI, Groq, Together...
+ * The key stays on the server and is sent only to that base URL.
+ */
+
+const c = () => config.ai.openaiCompat;
+
+function knownPolicy(host: string): Pick<ProviderPolicy, "retention" | "policyUrl"> {
+  if (host.endsWith("openai.com"))
+    return {
+      retention:
+        "OpenAI does not train on API data by default and keeps inputs and outputs for up to 30 days for abuse monitoring, unless you have a zero data retention (ZDR) agreement.",
+      policyUrl: "https://platform.openai.com/docs/guides/your-data",
+    };
+  if (host.endsWith("openrouter.ai"))
+    return {
+      retention:
+        "OpenRouter does not store prompt text unless you turn on logging in your account, but it forwards the request to an upstream provider with its own retention policy.",
+      policyUrl: "https://openrouter.ai/privacy",
+    };
+  if (host.endsWith("groq.com"))
+    return { retention: "See Groq's data policy.", policyUrl: "https://groq.com/privacy-policy/" };
+  return { retention: "It depends on who runs that server: check its policy before turning it on." };
+}
+
+export const openaiCompatProvider: Provider = {
+  id: "openai",
+  get label() {
+    return c().label || (c().baseUrl ? new URL(c().baseUrl).host : "API compatible");
+  },
+  get local() {
+    return isPrivateHost(c().baseUrl);
+  },
+  configured() {
+    return Boolean(c().baseUrl);
+  },
+  policy() {
+    const host = new URL(c().baseUrl).host;
+    const local = isPrivateHost(c().baseUrl);
+    return {
+      processor: `${c().label || host} (${host})`,
+      location: local ? "Your private network" : "Third-party servers",
+      sent: "The active conversation, model settings and attached images, on every message.",
+      ...(local ? { retention: "Decided by the server you run." } : knownPolicy(host)),
+    };
+  },
+  async listModels(): Promise<ModelInfo[]> {
+    if (!this.configured()) return [];
+    const local = isPrivateHost(c().baseUrl);
+    let names = c().models;
+    if (!names.length) {
+      try {
+        const r = await fetchT(`${c().baseUrl}/models`, {
+          headers: c().apiKey ? { authorization: `Bearer ${c().apiKey}` } : {},
+          timeoutMs: 3000,
+        });
+        if (r.ok) names = ((await r.json()) as { data?: { id: string }[] }).data?.map((m) => m.id).slice(0, 50) || [];
+      } catch {}
+    }
+    return names.map((n) => ({
+      id: `openai:${n}`,
+      provider: "openai",
+      model: n,
+      label: n,
+      local,
+      vision: c().visionModels.includes(n),
+    }));
+  },
+  async *stream(model: string, messages: ChatMessage[], opts: GenerateOptions) {
+    let r: Response;
+    try {
+      r = await fetchT(`${c().baseUrl}/chat/completions`, {
+        method: "POST",
+        signal: opts.signal,
+        headers: {
+          "content-type": "application/json",
+          ...(c().apiKey ? { authorization: `Bearer ${c().apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model,
+          stream: true,
+          temperature: opts.temperature,
+          max_tokens: opts.maxTokens,
+          messages: messages.map((m) =>
+            m.images?.length
+              ? {
+                  role: m.role,
+                  content: [
+                    { type: "text", text: m.content },
+                    ...m.images.map((i) => ({ type: "image_url", image_url: { url: `data:${i.mime};base64,${i.data}` } })),
+                  ],
+                }
+              : { role: m.role, content: m.content },
+          ),
+        }),
+      });
+    } catch {
+      if (opts.signal.aborted) return;
+      throw new ProviderError(`Could not connect to ${new URL(c().baseUrl).host}`, 503);
+    }
+    if (!r.ok || !r.body) {
+      const detail = (await r.text()).slice(0, 200);
+      throw new ProviderError(`The provider answered ${r.status}${detail ? `: ${detail}` : ""}`, r.status === 429 ? 429 : 502);
+    }
+    for await (const line of lines(r.body)) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") return;
+      try {
+        const j = JSON.parse(data) as { choices?: { delta?: { content?: string } }[]; error?: { message?: string } };
+        if (j.error) throw new ProviderError(j.error.message || "Provider error");
+        const t = j.choices?.[0]?.delta?.content;
+        if (t) yield t;
+      } catch (e) {
+        if (e instanceof ProviderError) throw e;
+      }
+    }
+  },
+};
